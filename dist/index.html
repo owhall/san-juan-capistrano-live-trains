@@ -201,8 +201,8 @@
     let playerReady = false;
     let pendingReplay = null;
     let replayAttempt = 0;
-    let replayPosition = null;
-    let replayPositionSetAt = null;
+    let liveAnchor = null;
+    let cameraUnavailable = false;
     let trainHistory = readTrainHistory();
 
     const esc = (value = '') => String(value).replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
@@ -258,83 +258,154 @@
       return trains;
     }
 
-    function videoPlayerOptions(videoId) {
-      return {
-        videoId,
+    const replayPrompt = 'Choose a recent train to replay its arrival.';
+    const cameraError = 'The YouTube camera is unavailable.';
+    const seekError = 'YouTube could not reach that moment in the camera recording.';
+
+    function startCamera() {
+      playerReady = false;
+      cameraUnavailable = false;
+      liveAnchor = null;
+      if (player) {
+        player.destroy();
+        const mount = document.createElement('div');
+        mount.id = 'station-video';
+        document.querySelector('.video-wrap').replaceChildren(mount);
+      }
+      player = new YT.Player('station-video', {
+        videoId: STATIONS[stationId].videoId,
         host: 'https://www.youtube-nocookie.com',
         playerVars: { autoplay: 1, mute: 1, playsinline: 1, rel: 0 },
         events: {
           onReady: event => {
-            playerReady = true;
+            if (event.target !== player) return;
             event.target.mute();
             event.target.playVideo();
-            if (pendingReplay) {
-              const replay = pendingReplay;
-              pendingReplay = null;
-              replayArrival(replay.timestamp, replay.label);
+          },
+          onStateChange: event => {
+            if (event.target !== player) return;
+            if (event.data === YT.PlayerState.ENDED) {
+              showCameraUnavailable('The YouTube camera stopped playing. Select the station to retry.');
+            } else if (event.data === YT.PlayerState.PLAYING && !liveAnchor) {
+              captureLivePosition(event.target);
             }
+          },
+          onError: event => {
+            if (event.target === player) showCameraUnavailable(cameraError);
           }
         }
-      };
+      });
     }
 
-    window.onYouTubeIframeAPIReady = () => {
-      player = new YT.Player('station-video', videoPlayerOptions(STATIONS[stationId].videoId));
-    };
+    window.onYouTubeIframeAPIReady = startCamera;
 
-    function replayArrival(timestamp, label) {
-      if (!playerReady || !player) {
-        pendingReplay = { timestamp, label };
-        playbackStatus.textContent = 'Preparing the camera replay…';
+    function showCameraUnavailable(message) {
+      cameraUnavailable = true;
+      playerReady = false;
+      pendingReplay = null;
+      replayAttempt += 1;
+      goLive.hidden = true;
+      replayAdjustments.hidden = true;
+      playbackStatus.textContent = message;
+    }
+
+    function captureLivePosition(activePlayer, retries = 20) {
+      if (activePlayer !== player || cameraUnavailable || liveAnchor) return;
+      const position = activePlayer.getCurrentTime();
+      if (!Number.isFinite(position) || position <= 0 || activePlayer.getPlayerState() !== YT.PlayerState.PLAYING) {
+        if (retries > 0) setTimeout(() => captureLivePosition(activePlayer, retries - 1), 250);
         return;
       }
-      const secondsBack = ((Date.now() - timestamp) / 1000) + REPLAY_LEAD_SECONDS;
-      const duration = player.getDuration();
-      const seekTarget = duration - secondsBack;
-      if (!Number.isFinite(duration) || duration <= 0 || seekTarget < 0) {
+      // A freshly opened stream plays near live. Its playback position is on the
+      // seekTo timeline, whereas getDuration() can use a different origin.
+      liveAnchor = { position, timestamp: Date.now() };
+      playerReady = true;
+      if (pendingReplay) {
+        const { timestamp, label } = pendingReplay;
+        pendingReplay = null;
+        replayArrival(timestamp, label);
+      } else {
+        playbackStatus.textContent = replayPrompt;
+      }
+    }
+
+    function seekReplay(position, successMessage) {
+      const attempt = ++replayAttempt;
+      let soughtAt = performance.now();
+      let retried = false;
+      goLive.hidden = false;
+      replayAdjustments.hidden = true;
+      playbackStatus.textContent = 'Seeking in the camera recording…';
+      player.seekTo(position, true);
+      player.playVideo();
+
+      function checkSeek() {
+        if (attempt !== replayAttempt || !playerReady) return;
+        const elapsed = (performance.now() - soughtAt) / 1000;
+        const current = player.getCurrentTime();
+        if (player.getPlayerState() === YT.PlayerState.PLAYING &&
+            Number.isFinite(current) && current >= position - 10 && current <= position + elapsed + 10) {
+          replayAdjustments.hidden = false;
+          playbackStatus.textContent = successMessage;
+          return;
+        }
+        // YouTube can settle the first seek at a different position while it
+        // switches from live playback to DVR. Retry on the settled timeline.
+        if (!retried && elapsed >= 2.5 && player.getPlayerState() === YT.PlayerState.PLAYING) {
+          retried = true;
+          soughtAt = performance.now();
+          player.seekTo(position, true);
+        } else if (elapsed >= 10) {
+          playbackStatus.textContent = seekError;
+          return;
+        }
+        setTimeout(checkSeek, 250);
+      }
+
+      setTimeout(checkSeek, 500);
+    }
+
+    function replayArrival(timestamp, label) {
+      if (cameraUnavailable || !Number.isFinite(timestamp)) return;
+      if (!playerReady) {
+        const request = { timestamp, label };
+        pendingReplay = request;
+        playbackStatus.textContent = 'Preparing the camera replay…';
+        setTimeout(() => {
+          if (pendingReplay !== request) return;
+          pendingReplay = null;
+          playbackStatus.textContent = 'The camera did not start. Try again once the video is playing.';
+        }, 15000);
+        return;
+      }
+      const position = liveAnchor.position + (timestamp - liveAnchor.timestamp) / 1000 - REPLAY_LEAD_SECONDS;
+      if (position < 0) {
         playbackStatus.textContent = 'That arrival is earlier than this camera session.';
         return;
       }
-      player.seekTo(Math.max(0, seekTarget), true);
-      player.playVideo();
-      replayPosition = Math.max(0, seekTarget);
-      replayPositionSetAt = Date.now();
-      goLive.hidden = false;
-      replayAdjustments.hidden = false;
-      playbackStatus.textContent = `Replaying ${label} at its Metrolink estimate. If the train is not visible, adjust by one minute.`;
-      const attempt = ++replayAttempt;
-      setTimeout(() => {
-        if (attempt !== replayAttempt || !playerReady) return;
-        const currentTime = player.getCurrentTime();
-        if (Number.isFinite(currentTime) && Math.abs(currentTime - seekTarget) > 120) {
-          playbackStatus.textContent = 'YouTube could not reach that moment. The footage may be outside the available DVR window.';
-        }
-      }, 6000);
+      seekReplay(position, `Replaying ${label} near its Metrolink estimate. Use the one-minute controls to adjust.`);
     }
 
     function adjustReplay(seconds) {
-      if (!playerReady || !player || goLive.hidden) return;
-      const elapsed = Number.isFinite(replayPositionSetAt) ? (Date.now() - replayPositionSetAt) / 1000 : 0;
-      const currentTime = Number.isFinite(replayPosition) ? replayPosition + elapsed : player.getCurrentTime();
-      if (!Number.isFinite(currentTime)) return;
-      replayPosition = Math.max(0, currentTime + seconds);
-      replayPositionSetAt = Date.now();
-      replayAttempt += 1;
-      player.seekTo(replayPosition, true);
-      player.playVideo();
-      playbackStatus.textContent = `Moved ${Math.abs(seconds) / 60} minute ${seconds < 0 ? 'earlier' : 'later'}. Metrolink estimates can differ from the camera by several minutes.`;
+      if (!playerReady || replayAdjustments.hidden || !Number.isFinite(seconds)) return;
+      const current = player.getCurrentTime();
+      if (!Number.isFinite(current)) return;
+      const livePosition = liveAnchor.position + (Date.now() - liveAnchor.timestamp) / 1000;
+      const target = current + seconds;
+      if (target < 0 || target >= livePosition) {
+        playbackStatus.textContent = 'That adjustment goes beyond the camera timeline.';
+        return;
+      }
+      seekReplay(target, `Moved ${Math.abs(seconds) / 60} minute ${seconds < 0 ? 'earlier' : 'later'}.`);
     }
 
     function returnToLive() {
-      if (!playerReady || !player) return;
+      pendingReplay = null;
       replayAttempt += 1;
-      replayPosition = null;
-      replayPositionSetAt = null;
-      player.seekTo(player.getDuration(), true);
-      player.playVideo();
       goLive.hidden = true;
       replayAdjustments.hidden = true;
-      playbackStatus.textContent = 'Live camera. Choose a recent train to replay its arrival.';
+      playbackStatus.textContent = 'Returning to the live camera…';
+      startCamera();
     }
 
     function selectStation(nextId, updateUrl = true) {
@@ -347,15 +418,10 @@
       statusLink.href = station.statusUrl;
       pendingReplay = null;
       replayAttempt += 1;
-      replayPosition = null;
-      replayPositionSetAt = null;
       goLive.hidden = true;
       replayAdjustments.hidden = true;
-      playbackStatus.textContent = 'Choose a recent train to replay its arrival.';
-      if (playerReady && player) {
-        player.loadVideoById(station.videoId);
-        player.mute();
-      }
+      playbackStatus.textContent = replayPrompt;
+      if (player) startCamera();
       stationButtons.forEach(button => button.setAttribute('aria-selected', String(button.dataset.station === stationId)));
       if (updateUrl) {
         const url = new URL(location.href);
