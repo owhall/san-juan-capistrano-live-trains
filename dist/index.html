@@ -52,6 +52,11 @@
     .video-wrap { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000; }
     .video-wrap iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
     .video-meta { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 14px 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+    .camera-sync { padding: 0 16px 14px; color: var(--muted); font-size: 12px; }
+    .camera-sync summary { width: fit-content; cursor: pointer; }
+    .camera-sync form { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
+    .camera-sync label { display: grid; gap: 4px; }
+    .camera-sync-status { margin: 8px 0 0; }
     .video-meta strong { color: var(--ink); font-weight: 600; }
     .video-copy { display: grid; gap: 4px; }
     #playback-status { font-size: 10px; line-height: 1.35; }
@@ -145,6 +150,18 @@
           <span class="video-copy"><span><strong>Trackside live stream</strong> · YouTube</span><span id="playback-status" aria-live="polite">Choose a recent train to replay its arrival.</span></span>
           <span class="video-actions"><span class="replay-adjustments" id="replay-adjustments" hidden><button class="replay-skip" type="button" data-replay-skip="-60">−1 min</button><button class="replay-skip" type="button" data-replay-skip="60">+1 min</button></span><button class="live-button" id="go-live" type="button" hidden>Go live</button><a id="stream-link" href="https://www.youtube.com/watch?v=-g1qAvXyIyQ" target="_blank" rel="noreferrer">Open stream ↗</a></span>
         </div>
+        <details class="camera-sync" id="camera-sync">
+          <summary>Sync to the camera clock</summary>
+          <p>Pause on a frame with a timestamp, then enter the date and time shown on the video. Use this for arrivals within 10 minutes of that frame.</p>
+          <form id="camera-sync-form">
+            <label>Camera date and time (Pacific)
+              <input id="camera-time" type="datetime-local" required step="1">
+            </label>
+            <button class="replay-skip" type="submit">Sync paused frame</button>
+            <button class="replay-skip" id="clear-camera-sync" type="button" hidden>Clear sync</button>
+          </form>
+          <p class="camera-sync-status" id="camera-sync-status" aria-live="polite"></p>
+        </details>
       </article>
 
       <aside class="card board" aria-label="Upcoming train arrivals">
@@ -196,12 +213,22 @@
     const playbackStatus = document.querySelector('#playback-status');
     const goLive = document.querySelector('#go-live');
     const replayAdjustments = document.querySelector('#replay-adjustments');
+    const cameraSyncForm = document.querySelector('#camera-sync-form');
+    const cameraTime = document.querySelector('#camera-time');
+    const cameraSyncStatus = document.querySelector('#camera-sync-status');
+    const clearCameraSync = document.querySelector('#clear-camera-sync');
+    const cameraTimeFormatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit',
+      day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+    });
+    const CAMERA_SYNC_WINDOW = 10 * 60 * 1000;
     const stationButtons = [...document.querySelectorAll('[data-station]')];
     let player;
     let playerReady = false;
     let pendingReplay = null;
     let replayAttempt = 0;
     let liveAnchor = null;
+    let cameraAnchor = null;
     let cameraUnavailable = false;
     let trainHistory = readTrainHistory();
 
@@ -266,6 +293,7 @@
       playerReady = false;
       cameraUnavailable = false;
       liveAnchor = null;
+      resetCameraSync();
       if (player) {
         player.destroy();
         const mount = document.createElement('div');
@@ -365,6 +393,44 @@
       setTimeout(checkSeek, 500);
     }
 
+    function parseCameraTime(value) {
+      if (!value) return null;
+      const localTime = value.length === 16 ? value + ':00' : value;
+      const candidates = ['-07:00', '-08:00'].map(offset => Date.parse(localTime + offset));
+      const matches = candidates.filter(timestamp => {
+        if (!Number.isFinite(timestamp)) return false;
+        const parts = Object.fromEntries(cameraTimeFormatter.formatToParts(timestamp)
+          .map(({ type, value }) => [type, value]));
+        return localTime === parts.year + '-' + parts.month + '-' + parts.day +
+          'T' + parts.hour + ':' + parts.minute + ':' + parts.second;
+      });
+      return matches.length === 1 ? matches[0] : null;
+    }
+
+    function syncCameraClock(event) {
+      event.preventDefault();
+      if (!playerReady || player.getPlayerState() !== YT.PlayerState.PAUSED) {
+        cameraSyncStatus.textContent = 'Pause YouTube on the timestamped frame before syncing.';
+        return;
+      }
+      const timestamp = parseCameraTime(cameraTime.value);
+      const position = player.getCurrentTime();
+      if (timestamp === null || !Number.isFinite(position) || position < 0) {
+        cameraSyncStatus.textContent = 'Enter an unambiguous Pacific date and time from the paused frame.';
+        return;
+      }
+      cameraAnchor = { position, timestamp };
+      cameraSyncStatus.textContent = 'Camera clock synced for nearby arrivals. Sync again if the recording skips.';
+      clearCameraSync.hidden = false;
+    }
+
+    function resetCameraSync() {
+      cameraAnchor = null;
+      cameraTime.value = '';
+      cameraSyncStatus.textContent = '';
+      clearCameraSync.hidden = true;
+    }
+
     function replayArrival(timestamp, label) {
       if (cameraUnavailable || !Number.isFinite(timestamp)) return;
       if (!playerReady) {
@@ -378,12 +444,22 @@
         }, 15000);
         return;
       }
-      const position = liveAnchor.position + (timestamp - liveAnchor.timestamp) / 1000 - REPLAY_LEAD_SECONDS;
+      const anchor = cameraAnchor || liveAnchor;
+      if (cameraAnchor && Math.abs(timestamp - anchor.timestamp) > CAMERA_SYNC_WINDOW) {
+        playbackStatus.textContent = 'Sync to a camera frame within 10 minutes of this arrival, or clear the sync for an approximate seek.';
+        return;
+      }
+      const position = anchor.position + (timestamp - anchor.timestamp) / 1000 - REPLAY_LEAD_SECONDS;
+      if (cameraAnchor && position >= liveAnchor.position + (Date.now() - liveAnchor.timestamp) / 1000) {
+        playbackStatus.textContent = 'That arrival is beyond the current recording from this camera frame.';
+        return;
+      }
       if (position < 0) {
         playbackStatus.textContent = 'That arrival is earlier than this camera session.';
         return;
       }
-      seekReplay(position, `Replaying ${label} near its Metrolink estimate. Use the one-minute controls to adjust.`);
+      const timing = cameraAnchor ? 'using the synced camera clock' : 'using YouTube’s approximate live timing';
+      seekReplay(position, `Replaying ${label} ${timing}. Use the one-minute controls to adjust.`);
     }
 
     function adjustReplay(seconds) {
@@ -519,6 +595,8 @@
       }
     }
 
+    cameraSyncForm.addEventListener('submit', syncCameraClock);
+    clearCameraSync.addEventListener('click', resetCameraSync);
     refresh.addEventListener('click', loadArrivals);
     goLive.addEventListener('click', returnToLive);
     replayAdjustments.addEventListener('click', event => {
